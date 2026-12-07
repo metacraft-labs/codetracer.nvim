@@ -144,6 +144,13 @@ local function on_notification(method, params)
     if session then
       controls.apply(session, params)
     end
+  elseif method == "collab/status" then
+    if session then
+      session.collab = params
+      controls.sync()
+      vim.cmd.redrawtabline()
+      pcall(vim.cmd, 'echon ""')
+    end
   elseif method == "source/tests" then
     if session then
       tests.apply(session, params)
@@ -481,7 +488,89 @@ local SUBCOMMANDS = {
       files.pick_source(s)
     end
   end,
+  join = function(args)
+    local url = args[1]
+    if url == nil or url == "" then
+      vim.notify("codetracer: usage :CodeTracer join <room-url> [trace-folder]", vim.log.levels.WARN)
+      return
+    end
+    M.join(url, args[2])
+  end,
+  follow = function(args)
+    local want = nil
+    if args[1] == "on" or args[1] == "true" then
+      want = true
+    elseif args[1] == "off" or args[1] == "false" then
+      want = false
+    end
+    M.follow(want)
+  end,
 }
+
+--- Join a live cross-surface collaborative debugging room (`ws://` or `http://`).
+function M.join(url, trace, cb)
+  local function do_join(session)
+    M.with_server(function(conn)
+      rpc.request(conn, "session/collab-join", {
+        session = session.id,
+        url = url,
+        surface = "nvim",
+        name = "Neovim",
+      }, function(err, res)
+        if err then
+          vim.notify("codetracer join failed: " .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
+          if cb then cb(nil, err) end
+          return
+        end
+        session.collab = res
+        controls.sync()
+        vim.cmd.redrawtabline()
+        vim.notify("codetracer: " .. (res.summary or ("joined room " .. tostring(res.roomId))), vim.log.levels.INFO)
+        if cb then cb(res) end
+      end)
+    end)
+  end
+
+  local current = state.current_session()
+  if trace ~= nil and trace ~= "" then
+    M.open(trace, function(session)
+      if session then
+        do_join(session)
+      end
+    end)
+  elseif current ~= nil then
+    do_join(current)
+  else
+    vim.notify("codetracer: open a trace first or pass :CodeTracer join <url> <trace-folder>", vim.log.levels.WARN)
+  end
+end
+
+--- Toggle or set Follow mode in the active collaborative debugging room.
+function M.follow(following, cb)
+  local session = state.current_session()
+  if session == nil then
+    vim.notify("codetracer: no active session", vim.log.levels.WARN)
+    return
+  end
+  local params = { session = session.id }
+  if following ~= nil then
+    params.following = following
+  end
+  M.with_server(function(conn)
+    rpc.request(conn, "session/collab-follow", params, function(err, res)
+      if err then
+        vim.notify("codetracer follow failed: " .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
+        if cb then cb(nil, err) end
+        return
+      end
+      session.collab = res
+      controls.sync()
+      vim.cmd.redrawtabline()
+      vim.notify("codetracer: " .. (res.summary or "follow updated"), vim.log.levels.INFO)
+      if cb then cb(res) end
+    end)
+  end)
+end
 
 function M.command(opts)
   local args = opts.fargs

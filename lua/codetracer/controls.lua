@@ -26,14 +26,42 @@ local function escape(text)
   return (text:gsub("%%", "%%%%"))
 end
 
+local function collab_badge(session)
+  local c = session and session.collab
+  if not c or not c.connected then
+    return ""
+  end
+  local peers = type(c.participants) == "table" and #c.participants or 1
+  local labels = {}
+  local seen = {}
+  if type(c.participants) == "table" then
+    for _, p in ipairs(c.participants) do
+      local lbl = p.label or p.surface or "Peer"
+      if not seen[lbl] then
+        seen[lbl] = true
+        labels[#labels + 1] = lbl
+      end
+    end
+  end
+  local surf = #labels > 0 and (" [" .. table.concat(labels, "·") .. "]") or ""
+  local mode = c.following == false and "Local" or "Following"
+  return ("%%#CodeTracerControl# ● Live:%d%s · %s %%#TabLineFill# "):format(
+    peers, escape(surf), escape(mode)
+  )
+end
+
 --- The strip for `session`, in statusline syntax: each control's glyph in a
 --- click region; a disabled control dimmed and without one.
 function M.strip(session)
   if session == nil or session.controls == nil then
-    return ""
+    return collab_badge(session)
   end
   local glyphs = state.opts.controls_glyphs or "unicode"
   local parts = {}
+  local badge = collab_badge(session)
+  if badge ~= "" then
+    parts[#parts + 1] = badge
+  end
   for i, b in ipairs(session.controls) do
     local glyph = (b.glyphs and b.glyphs[glyphs]) or b.label
     if b.enabled then
