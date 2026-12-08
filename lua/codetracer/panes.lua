@@ -120,6 +120,9 @@ function M.apply_content(session, params)
   if params.image then
     require("codetracer.images").show(session, pane, params.image)
   end
+  if params.graphics then
+    require("codetracer.images").sync_nested(session, pane, params.graphics)
+  end
 end
 
 local function set_row_marks(buf, index, row)
@@ -438,6 +441,9 @@ function M.report_size(session, pane, win)
 end
 
 function M.close(session, pane)
+  local images = require("codetracer.images")
+  images.clear(pane)
+  images.clear_nested(pane)
   if pane.opened then
     pane.opened = false
     pane.sent_width, pane.sent_height = nil, nil

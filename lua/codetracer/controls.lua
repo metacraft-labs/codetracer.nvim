@@ -45,9 +45,7 @@ local function collab_badge(session)
   end
   local surf = #labels > 0 and (" [" .. table.concat(labels, "·") .. "]") or ""
   local mode = c.following == false and "Local" or "Following"
-  return ("%%#CodeTracerControl# ● Live:%d%s · %s %%#TabLineFill# "):format(
-    peers, escape(surf), escape(mode)
-  )
+  return ("%%#CodeTracerControl# ● Live:%d%s · %s %%#TabLineFill# "):format(peers, escape(surf), escape(mode))
 end
 
 --- The strip for `session`, in statusline syntax: each control's glyph in a

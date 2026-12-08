@@ -30,6 +30,7 @@ test: test-unit test-integration
 # The suites that need no pane server.
 test-unit:
     {{nvim}} -c "luafile tests/unit_spec.lua"
+    {{nvim}} -c "luafile tests/graphics_panel_spec.lua"
 
 # The plugin against a real pane server and recording (see above). The image
 # cases also need CODETRACER_CT_GFX_PLAYER_CMD (the visual replay player, with

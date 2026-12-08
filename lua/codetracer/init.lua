@@ -30,9 +30,13 @@ M.defaults = {
   mappings = {},
   --- `j`/`k` do what Down/Up do in a pane, unless you bind them yourself.
   vim_motions = true,
-  --- Draw images (the frame viewer's frames) through image.nvim when it is
-  --- installed; `false` stays text-only.
+  --- Draw images (the frame viewer's frames and nested panel graphics) through
+  --- image.nvim or built-in terminal graphics backends; `false` stays text-only.
   images = true,
+  --- Graphics backend: `"auto" | "image.nvim" | "sixel" | "kitty" | "iterm2" | "octant"`.
+  images_backend = "auto",
+  --- Optional path to CodeTracer's Rich HTML renderer (`ct-md-tui` / `ct-rich-render`).
+  graphics_renderer = nil,
   --- Panel roles (§E8): `fileTree = "editor"` cedes the file tree to your own
   --- (netrw, nvim-tree, neo-tree, oil.nvim): CodeTracer's file pane is then
   --- left out of the layouts, and `:CodeTracer sources` lists the recording's
@@ -464,6 +468,9 @@ local SUBCOMMANDS = {
       images.toggle_frames(s)
     end
   end,
+  graphics = function(args)
+    require("codetracer.graphics_panel").open(args[1])
+  end,
   -- Generated-Code-Listing §13.4: the generated C of the line under the
   -- cursor, and the stop's machine code, in the Low Level Code pane (the
   -- server places it beside the source).
@@ -519,14 +526,18 @@ function M.join(url, trace, cb)
       }, function(err, res)
         if err then
           vim.notify("codetracer join failed: " .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
-          if cb then cb(nil, err) end
+          if cb then
+            cb(nil, err)
+          end
           return
         end
         session.collab = res
         controls.sync()
         vim.cmd.redrawtabline()
         vim.notify("codetracer: " .. (res.summary or ("joined room " .. tostring(res.roomId))), vim.log.levels.INFO)
-        if cb then cb(res) end
+        if cb then
+          cb(res)
+        end
       end)
     end)
   end
@@ -560,14 +571,18 @@ function M.follow(following, cb)
     rpc.request(conn, "session/collab-follow", params, function(err, res)
       if err then
         vim.notify("codetracer follow failed: " .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
-        if cb then cb(nil, err) end
+        if cb then
+          cb(nil, err)
+        end
         return
       end
       session.collab = res
       controls.sync()
       vim.cmd.redrawtabline()
       vim.notify("codetracer: " .. (res.summary or "follow updated"), vim.log.levels.INFO)
-      if cb then cb(res) end
+      if cb then
+        cb(res)
+      end
     end)
   end)
 end
@@ -695,9 +710,11 @@ function M.setup(opts)
     end,
   })
   files.attach(group)
+  images.attach(group)
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
+      images.clear_all()
       if state.conn then
         M._stopping = true
         rpc.stop(state.conn)

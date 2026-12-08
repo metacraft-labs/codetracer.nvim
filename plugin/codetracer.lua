@@ -20,6 +20,17 @@ end, {
   desc = "CodeTracer: open a recording, run an operation, switch sessions",
 })
 
+vim.api.nvim_create_user_command("CodeTracerGraphics", function(opts)
+  ensure_setup()
+  require("codetracer.graphics_panel").open(opts.fargs[1])
+end, {
+  nargs = "?",
+  complete = function(arglead)
+    return require("codetracer.graphics_panel").complete(arglead)
+  end,
+  desc = "CodeTracer: open custom tall graphics preview panel",
+})
+
 -- A session file (`:mksession`) that saved CodeTracer sessions brings them
 -- back (`:help codetracer-sessions`). Registered here, not in setup(), so a
 -- session loaded at startup (`nvim -S`) is restored without any setup call.
