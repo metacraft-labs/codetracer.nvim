@@ -7,12 +7,14 @@
 --- cycling, Dark/Light theme toggling, and clean teardown.
 local images = require("codetracer.images")
 local state = require("codetracer.state")
+local UV = vim.uv or vim.loop
 
 local M = {}
 
 M.VIEWS = { "tall", "visualizer", "eventlog" }
 M.BACKENDS = { "sixel", "kitty", "iterm2", "octant" }
 M.DEFAULT_DEMO = "/tmp/ct-demos/tall-graphical-demo.html"
+M.RESIZE_DEBOUNCE_MS = 60
 
 M._ns = vim.api.nvim_create_namespace("codetracer.graphics_panel")
 M._panel = nil
@@ -91,6 +93,56 @@ local function clear_kitty(panel)
   end
 end
 
+local function resolve_panel_cell_size(panel, refresh)
+  if panel.explicit_cell_w and panel.explicit_cell_h then
+    local scaled = images.scale_cell_size(panel.explicit_cell_w, panel.explicit_cell_h, panel.backend)
+    panel.cell_px_w = scaled.cell_w
+    panel.cell_px_h = scaled.cell_h
+    panel.hidpi = scaled.hidpi
+    return scaled.cell_w, scaled.cell_h
+  end
+  local detected = images.detect_cell_size(panel.backend, { refresh = refresh })
+  panel.cell_px_w = detected.cell_w
+  panel.cell_px_h = detected.cell_h
+  panel.hidpi = detected.hidpi
+  return detected.cell_w, detected.cell_h
+end
+
+local function stop_panel_resize_timer(panel)
+  if panel and panel.resize_timer then
+    pcall(function()
+      panel.resize_timer:stop()
+      panel.resize_timer:close()
+    end)
+    panel.resize_timer = nil
+  end
+end
+
+local function schedule_panel_resize(panel, delay_ms)
+  if panel == nil then
+    return
+  end
+  local delay = delay_ms or (state.opts and state.opts.graphics_resize_debounce_ms) or M.RESIZE_DEBOUNCE_MS
+  if panel.resize_timer == nil then
+    panel.resize_timer = UV.new_timer()
+  else
+    pcall(panel.resize_timer.stop, panel.resize_timer)
+  end
+  panel.resize_timer:start(
+    delay,
+    0,
+    vim.schedule_wrap(function()
+      if M._panel == panel and panel.win and vim.api.nvim_win_is_valid(panel.win) then
+        resolve_panel_cell_size(panel, true)
+        if #vim.api.nvim_list_uis() > 0 then
+          pcall(vim.cmd, "redraw!")
+        end
+        M.render(true)
+      end
+    end)
+  )
+end
+
 --- Return the active graphics panel state table, or nil when closed.
 function M.state()
   return M._panel
@@ -106,13 +158,16 @@ function M.render(force_rerender)
     return nil
   end
 
+  local cell_w, cell_h = resolve_panel_cell_size(panel, false)
   local rect = images.window_rect(panel.win)
   local cols = math.max(10, rect.width)
   local rows = math.max(4, rect.height)
-  local px_w = cols * panel.cell_px_w
-  local view_h = rows * panel.cell_px_h
+  local px_w = cols * cell_w
+  local view_h = rows * cell_h
 
-  if force_rerender or panel.rendered == nil or panel.rendered_w ~= px_w then
+  local use_host = panel.host_kind ~= nil and images.resolve_host_cmd({ host_cmd = panel.host_cmd }) ~= nil
+
+  if not use_host and (force_rerender or panel.rendered == nil or panel.rendered_w ~= px_w) then
     local src = build_source(panel)
     panel.rendered = images.render_source(src, {
       px_width = px_w,
@@ -122,6 +177,8 @@ function M.render(force_rerender)
     })
     panel.rendered_w = px_w
     panel.total_h = panel.rendered.height or (view_h * 3)
+  elseif use_host then
+    panel.total_h = math.max(view_h, panel.total_h or view_h)
   end
 
   local clip = images.clip_viewport(panel.total_h, view_h, panel.scroll_px, rows)
@@ -160,6 +217,40 @@ function M.render(force_rerender)
   vim.api.nvim_buf_set_lines(panel.buf, 0, -1, false, { "" })
   vim.bo[panel.buf].modifiable = false
 
+  local target_rect = {
+    row = rect.row,
+    col = rect.col,
+    width = cols,
+    height = rows,
+  }
+  if (panel.backend == "sixel" or panel.backend == "iterm2") and images.has_overlapping_float(target_rect) then
+    panel.hidden_by_float = true
+    panel.last_result = { backend = panel.backend, hidden_by_float = true }
+    return panel.last_result
+  end
+  panel.hidden_by_float = false
+
+  if use_host then
+    panel.tick = (panel.tick or 0) + 1
+    images.render_via_host({
+      id = "graphics-panel",
+      kind = panel.host_kind,
+      tick = panel.tick,
+      px_w = px_w,
+      px_h = view_h,
+      crop_top_px = 0,
+      crop_h_px = view_h,
+      backend = panel.backend,
+      screen_row = rect.row,
+      screen_col = rect.col,
+      sync_output = panel.sync_output,
+      host_cmd = panel.host_cmd,
+      rect = target_rect,
+    })
+    panel.last_result = { backend = panel.backend, host = true }
+    return panel.last_result
+  end
+
   local res = images.emit_graphic(panel.backend, panel.rendered, {
     cols = cols,
     rows = rows,
@@ -168,8 +259,10 @@ function M.render(force_rerender)
     screen_row = rect.row,
     screen_col = rect.col,
     kitty_id = panel.kitty_id,
-    cell_px_w = panel.cell_px_w,
-    cell_px_h = panel.cell_px_h,
+    cell_px_w = cell_w,
+    cell_px_h = cell_h,
+    already_scaled = true,
+    sync_output = panel.sync_output,
   })
   panel.last_result = res
 
@@ -247,6 +340,8 @@ function M.close()
     return
   end
   M._panel = nil
+  stop_panel_resize_timer(panel)
+  images.unregister_float_listener("graphics_panel")
   clear_kitty(panel)
   if panel.augroup then
     pcall(vim.api.nvim_del_augroup_by_id, panel.augroup)
@@ -356,30 +451,76 @@ function M.open(arg, opts)
   style_window(win)
 
   local augroup = vim.api.nvim_create_augroup("codetracer.graphics_panel", { clear = true })
+  local backend = resolve_initial_backend(opts)
   M._panel = {
     buf = buf,
     win = win,
     view = view,
     file_path = file_path,
     theme = opts.theme or "dark",
-    backend = resolve_initial_backend(opts),
+    backend = backend,
     scroll_px = 0,
     total_h = 0,
     view_h = 0,
-    cell_px_w = opts.cell_px_w or 8,
-    cell_px_h = opts.cell_px_h or 16,
+    explicit_cell_w = opts.cell_px_w,
+    explicit_cell_h = opts.cell_px_h,
+    cell_px_w = opts.cell_px_w or images.DEFAULT_CELL_W,
+    cell_px_h = opts.cell_px_h or images.DEFAULT_CELL_H,
+    sync_output = opts.sync_output,
+    host_cmd = opts.host_cmd,
+    host_kind = opts.host_kind,
     use_renderer = opts.use_renderer,
+    hidden_by_float = false,
+    resize_timer = nil,
     augroup = augroup,
   }
+  resolve_panel_cell_size(M._panel, false)
 
   install_keymaps(buf)
+
+  images.register_float_listener("graphics_panel", function(force_repaint)
+    local p = M._panel
+    if p == nil or p.win == nil or not vim.api.nvim_win_is_valid(p.win) then
+      return nil
+    end
+    if p.backend ~= "sixel" and p.backend ~= "iterm2" then
+      return nil
+    end
+    local r = images.window_rect(p.win)
+    local overlapped = r ~= nil
+      and images.has_overlapping_float({
+        row = r.row,
+        col = r.col,
+        width = r.width,
+        height = r.height,
+      })
+    if overlapped and not p.hidden_by_float then
+      p.hidden_by_float = true
+      return "hidden"
+    elseif not overlapped and (p.hidden_by_float or force_repaint) then
+      p.hidden_by_float = false
+      M.render(false)
+      return "restored"
+    end
+    return nil
+  end)
 
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = augroup,
     callback = function()
       if M._panel and M._panel.win and vim.api.nvim_win_is_valid(M._panel.win) then
-        M.render(true)
+        schedule_panel_resize(M._panel)
       end
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinNew", {
+    group = augroup,
+    callback = function()
+      vim.schedule(function()
+        if #images.floating_windows() > 0 then
+          images.handle_float_change()
+        end
+      end)
     end,
   })
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -387,6 +528,10 @@ function M.open(arg, opts)
     callback = function(ev)
       if M._panel and tonumber(ev.match) == M._panel.win then
         M.close()
+      else
+        vim.defer_fn(function()
+          images.handle_float_change()
+        end, 30)
       end
     end,
   })

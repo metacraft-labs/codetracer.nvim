@@ -11,9 +11,16 @@ local M = {}
 
 local ESC = "\27"
 local BEL = "\7"
+local UV = vim.uv or vim.loop
 
 M.PANE = "frameViewer"
 M.BACKENDS = { "sixel", "kitty", "iterm2", "octant" }
+M.DEFAULT_CELL_W = 8
+M.DEFAULT_CELL_H = 16
+M.HIDPI_CELL_H_THRESHOLD = 26
+M.RESIZE_DEBOUNCE_MS = 60
+M.SYNC_BEGIN = ESC .. "[?2026h"
+M.SYNC_END = ESC .. "[?2026l"
 M.nested_ns = vim.api.nvim_create_namespace("codetracer.nested_graphics")
 M.pane_ns = vim.api.nvim_create_namespace("codetracer.pane_graphics")
 
@@ -25,6 +32,21 @@ M._writer = nil
 M._render_cache = {}
 M._attached = false
 M._hl_cache = {}
+M._raw_cell_size = nil
+M._resize_timer = nil
+M._float_listeners = {}
+M._host = {
+  job = nil,
+  cmd = nil,
+  stdout_buf = "",
+  pending_req = 0,
+  last_enc_us = 0,
+  last_bytes = 0,
+  frames_rendered = 0,
+  start_ms = UV.hrtime() / 1e6,
+  pending_meta = {},
+  on_frame = nil,
+}
 
 -- ---------------------------------------------------------------------------
 -- Pure Lua helpers: PNG dimensions, minimal PNG encoder, viewport clipping
@@ -600,7 +622,178 @@ function M.server_sends_images()
 end
 
 -- ---------------------------------------------------------------------------
--- Terminal writer & window-clipped placement
+-- Dynamic Retina HiDPI cell-size detection & DEC Synchronized Output
+-- ---------------------------------------------------------------------------
+
+--- Parse `"<width> <height>"` output from `tmux display-message`.
+function M.parse_tmux_cell_size(out)
+  if type(out) ~= "string" then
+    return nil, nil
+  end
+  local cw, ch = out:match("(%d+)%s+(%d+)")
+  cw, ch = tonumber(cw), tonumber(ch)
+  if cw and ch and cw > 0 and ch > 0 then
+    return cw, ch
+  end
+  return nil, nil
+end
+
+local ffi_winsize_declared = false
+local function probe_tiocgwinsz()
+  local ok, ffi = pcall(require, "ffi")
+  if not ok or ffi == nil then
+    return nil, nil
+  end
+  if not ffi_winsize_declared then
+    pcall(
+      ffi.cdef,
+      [[
+      struct ct_winsize {
+        unsigned short ws_row;
+        unsigned short ws_col;
+        unsigned short ws_xpixel;
+        unsigned short ws_ypixel;
+      };
+      int ioctl(int fd, unsigned long request, ...);
+      int open(const char *pathname, int flags);
+      int close(int fd);
+    ]]
+    )
+    ffi_winsize_declared = true
+  end
+  local req = (ffi.os == "OSX" or ffi.os == "BSD") and 0x40087468 or 0x5413
+  local ws = ffi.new("struct ct_winsize")
+  local function query_fd(fd)
+    if ffi.C.ioctl(fd, req, ws) == 0 and ws.ws_col > 0 and ws.ws_row > 0 and ws.ws_xpixel > 0 and ws.ws_ypixel > 0 then
+      return math.floor(ws.ws_xpixel / ws.ws_col), math.floor(ws.ws_ypixel / ws.ws_row)
+    end
+    return nil, nil
+  end
+  local cw, ch = query_fd(1)
+  if cw and ch then
+    return cw, ch
+  end
+  local fd = ffi.C.open("/dev/tty", 0)
+  if fd >= 0 then
+    cw, ch = query_fd(fd)
+    ffi.C.close(fd)
+    if cw and ch then
+      return cw, ch
+    end
+  end
+  return nil, nil
+end
+
+--- Scale raw terminal cell pixel dimensions for `backend`.
+--- On Retina HiDPI displays (`raw_h >= 26`), Sixel draws in 1x logical points
+--- (automatic `÷ 2`), while Kitty and iTerm2 PNG preserve full native resolution.
+function M.scale_cell_size(raw_w, raw_h, backend)
+  local rw = math.floor(tonumber(raw_w) or M.DEFAULT_CELL_W)
+  local rh = math.floor(tonumber(raw_h) or M.DEFAULT_CELL_H)
+  if rw <= 0 then
+    rw = M.DEFAULT_CELL_W
+  end
+  if rh <= 0 then
+    rh = M.DEFAULT_CELL_H
+  end
+  -- Guard against stale SSH TIOCGWINSZ ypixel after window height shrink.
+  if rh > rw * 3 then
+    rh = math.floor((rw * 24) / 10)
+  end
+  local hidpi = rh >= M.HIDPI_CELL_H_THRESHOLD and 2 or 1
+  local cw, ch = rw, rh
+  if backend == "sixel" and hidpi == 2 then
+    cw = math.max(6, math.floor((rw + 1) / 2))
+    ch = math.max(12, math.floor((rh + 1) / 2))
+  end
+  return {
+    cell_w = cw,
+    cell_h = ch,
+    raw_w = rw,
+    raw_h = rh,
+    hidpi = hidpi,
+  }
+end
+
+--- Probe raw physical cell pixel dimensions via tmux (`client_cell_width/height`)
+--- or POSIX `TIOCGWINSZ`, caching the result until `opts.refresh` is set.
+function M.detect_raw_cell_size(opts)
+  opts = opts or {}
+  if opts.raw_w and opts.raw_h then
+    return opts.raw_w, opts.raw_h, "explicit"
+  end
+  if opts.tmux_output ~= nil then
+    local cw, ch = M.parse_tmux_cell_size(opts.tmux_output)
+    if cw and ch then
+      return cw, ch, "tmux"
+    end
+  end
+  if type(opts.probe) == "function" then
+    local cw, ch = opts.probe()
+    if cw and ch and cw > 0 and ch > 0 then
+      return cw, ch, "probe"
+    end
+  end
+  if M._raw_cell_size and not opts.refresh then
+    return M._raw_cell_size.w, M._raw_cell_size.h, M._raw_cell_size.source
+  end
+  if opts.force_probe or #vim.api.nvim_list_uis() > 0 then
+    if vim.env.TMUX and vim.env.TMUX ~= "" then
+      local out = vim.fn.system("tmux display-message -p '#{client_cell_width} #{client_cell_height}' 2>/dev/null")
+      local cw, ch = M.parse_tmux_cell_size(out)
+      if cw and ch then
+        M._raw_cell_size = { w = cw, h = ch, source = "tmux" }
+        return cw, ch, "tmux"
+      end
+    end
+    local ok, cw, ch = pcall(probe_tiocgwinsz)
+    if ok and cw and ch and cw > 0 and ch > 0 then
+      M._raw_cell_size = { w = cw, h = ch, source = "tiocgwinsz" }
+      return cw, ch, "tiocgwinsz"
+    end
+  end
+  return M.DEFAULT_CELL_W, M.DEFAULT_CELL_H, "default"
+end
+
+--- Detect backend-appropriate cell pixel dimensions (`÷ 2` logical points for
+--- Sixel on Retina HiDPI, full resolution for Kitty/iTerm2 PNG).
+function M.detect_cell_size(backend, opts)
+  local rw, rh, source = M.detect_raw_cell_size(opts)
+  local scaled = M.scale_cell_size(rw, rh, backend)
+  scaled.source = source
+  return scaled
+end
+
+--- Whether DEC Synchronized Output (`CSI ? 2026 h/l`) is enabled (default `true`).
+function M.sync_output_enabled(opts)
+  if opts and opts.sync_output ~= nil then
+    return opts.sync_output ~= false
+  end
+  if state.opts and state.opts.sync_output ~= nil then
+    return state.opts.sync_output ~= false
+  end
+  if state.opts and state.opts.images_sync_output ~= nil then
+    return state.opts.images_sync_output ~= false
+  end
+  return true
+end
+
+--- Wrap raw terminal escape bytes in DEC Synchronized Output markers when enabled.
+function M.wrap_sync_output(bytes, opts)
+  if type(bytes) ~= "string" or bytes == "" then
+    return bytes or ""
+  end
+  if not M.sync_output_enabled(opts) then
+    return bytes
+  end
+  if bytes:sub(1, #M.SYNC_BEGIN) == M.SYNC_BEGIN and bytes:sub(-#M.SYNC_END) == M.SYNC_END then
+    return bytes
+  end
+  return M.SYNC_BEGIN .. bytes .. M.SYNC_END
+end
+
+-- ---------------------------------------------------------------------------
+-- Terminal writer, floating-window collision detection & window geometry
 -- ---------------------------------------------------------------------------
 
 function M.alloc_kitty_id()
@@ -640,11 +833,80 @@ function M.write_escape(bytes)
   return false
 end
 
---- Wrap a graphics payload with cursor save, 1-based terminal CUP, and restore.
-function M.place_escape(screen_row, screen_col, payload)
+--- Wrap a graphics payload with cursor save, 1-based terminal CUP, restore, and
+--- optional DEC Synchronized Output (`CSI ? 2026 h/l`, enabled by default).
+function M.place_escape(screen_row, screen_col, payload, opts)
   local r = math.max(1, math.floor(screen_row or 1))
   local c = math.max(1, math.floor(screen_col or 1))
-  return ("%s[s%s[%d;%dH%s%s[u"):format(ESC, ESC, r, c, payload, ESC)
+  local framed = ("%s[s%s[%d;%dH%s%s[u"):format(ESC, ESC, r, c, payload, ESC)
+  return M.wrap_sync_output(framed, opts)
+end
+
+--- Return 1-based screen rectangles for all live floating windows.
+function M.floating_windows()
+  local floats = {}
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(w) then
+      local cfg = vim.api.nvim_win_get_config(w)
+      if cfg and cfg.relative and cfg.relative ~= "" and not cfg.hide then
+        local pos = vim.fn.win_screenpos(w)
+        local row = pos and pos[1] or 1
+        local col = pos and pos[2] or 1
+        local width = vim.api.nvim_win_get_width(w)
+        local height = vim.api.nvim_win_get_height(w)
+        local has_border = cfg.border ~= nil and cfg.border ~= "none" and cfg.border ~= ""
+        if has_border then
+          row = math.max(1, row - 1)
+          col = math.max(1, col - 1)
+          width = width + 2
+          height = height + 2
+        end
+        floats[#floats + 1] = {
+          win = w,
+          row = row,
+          col = col,
+          width = math.max(1, width),
+          height = math.max(1, height),
+        }
+      end
+    end
+  end
+  return floats
+end
+
+--- Return true when two 1-based screen rectangles `{ row, col, width, height }` intersect.
+function M.rects_overlap(a, b)
+  if not a or not b then
+    return false
+  end
+  local a_bot = a.row + math.max(1, a.height) - 1
+  local b_bot = b.row + math.max(1, b.height) - 1
+  local a_right = a.col + math.max(1, a.width) - 1
+  local b_right = b.col + math.max(1, b.width) - 1
+  return a.row <= b_bot and b.row <= a_bot and a.col <= b_right and b.col <= a_right
+end
+
+--- Return true when any live floating window overlaps `target_rect`.
+function M.has_overlapping_float(target_rect)
+  if target_rect == nil then
+    return false
+  end
+  for _, flt in ipairs(M.floating_windows()) do
+    if M.rects_overlap(target_rect, flt) then
+      return true, flt.win
+    end
+  end
+  return false, nil
+end
+
+--- Register a callback invoked when floating windows open or close.
+function M.register_float_listener(key, fn)
+  M._float_listeners[key] = fn
+end
+
+--- Unregister a floating-window collision listener.
+function M.unregister_float_listener(key)
+  M._float_listeners[key] = nil
 end
 
 --- Compute the inner screen rectangle of `win` (1-based screen coordinates).
@@ -652,14 +914,25 @@ function M.window_rect(win)
   if win == nil or not vim.api.nvim_win_is_valid(win) then
     return nil
   end
-  local pos = vim.fn.win_screenpos(win)
-  local row = (pos and pos[1] or 1)
-  local col = (pos and pos[2] or 1)
-  local width = vim.api.nvim_win_get_width(win)
-  local height = vim.api.nvim_win_get_height(win)
-  local has_winbar = vim.wo[win].winbar ~= nil and vim.wo[win].winbar ~= ""
-  if has_winbar then
-    row = row + 1
+  local info = vim.fn.getwininfo(win)[1]
+  local row, col, width, height, textoff
+  if info then
+    row = info.winrow + (info.winbar or 0)
+    col = info.wincol
+    width = info.width
+    height = info.height
+    textoff = info.textoff or 0
+  else
+    local pos = vim.fn.win_screenpos(win)
+    row = (pos and pos[1] or 1)
+    col = (pos and pos[2] or 1)
+    width = vim.api.nvim_win_get_width(win)
+    height = vim.api.nvim_win_get_height(win)
+    local has_winbar = vim.wo[win].winbar ~= nil and vim.wo[win].winbar ~= ""
+    if has_winbar then
+      row = row + 1
+    end
+    textoff = 0
   end
   local view = vim.api.nvim_win_call(win, function()
     return vim.fn.winsaveview()
@@ -670,6 +943,8 @@ function M.window_rect(win)
   return {
     row = row,
     col = col,
+    text_col = col + textoff,
+    textoff = textoff,
     width = math.max(1, width),
     height = math.max(1, height),
     topline = view and view.topline or 1,
@@ -1059,8 +1334,19 @@ function M.emit_graphic(backend, rendered, opts)
   opts = opts or {}
   local cols = math.max(1, math.floor(opts.cols or 40))
   local rows = math.max(1, math.floor(opts.rows or 10))
-  local cell_w = opts.cell_px_w or 8
-  local cell_h = opts.cell_px_h or 16
+  local cell_w, cell_h
+  if opts.cell_px_w and opts.cell_px_h then
+    if opts.already_scaled then
+      cell_w, cell_h = opts.cell_px_w, opts.cell_px_h
+    else
+      local scaled = M.scale_cell_size(opts.cell_px_w, opts.cell_px_h, backend)
+      cell_w, cell_h = scaled.cell_w, scaled.cell_h
+    end
+  else
+    local detected = M.detect_cell_size(backend)
+    cell_w = opts.cell_px_w or detected.cell_w
+    cell_h = opts.cell_px_h or detected.cell_h
+  end
   local scroll_px = opts.scroll_px or 0
   local view_h = opts.view_h or (rows * cell_h)
   local screen_row = opts.screen_row or 1
@@ -1073,21 +1359,23 @@ function M.emit_graphic(backend, rendered, opts)
       virt_lines = M.encode_octant_lines(grid, cols, rows),
     }
   elseif backend == "sixel" then
-    local target_w = math.min(cols * cell_w, 640)
-    local target_h = math.min(rows * cell_h, 640)
+    local target_w = math.min(cols * cell_w, 1280)
+    local target_h = math.min(rows * cell_h, 1280)
     local grid = ensure_grid(rendered, scroll_px, view_h, target_w, target_h)
     local payload = M.encode_sixel(grid)
-    local esc = M.place_escape(screen_row, screen_col, payload)
+    local esc = M.place_escape(screen_row, screen_col, payload, opts)
     M.write_escape(esc)
     return {
       backend = "sixel",
       payload = payload,
       escape = esc,
+      cell_w = cell_w,
+      cell_h = cell_h,
     }
   elseif backend == "kitty" then
     local kitty_id = opts.kitty_id or M.alloc_kitty_id()
-    local target_w = math.min(cols * cell_w, 800)
-    local target_h = math.min(rows * cell_h, 800)
+    local target_w = math.min(cols * cell_w, 1600)
+    local target_h = math.min(rows * cell_h, 1600)
     local png_bytes = ensure_png_bytes(rendered, scroll_px, view_h, target_w, target_h)
     local payload = M.encode_kitty(png_bytes, {
       id = kitty_id,
@@ -1095,31 +1383,230 @@ function M.emit_graphic(backend, rendered, opts)
       cols = cols,
       rows = rows,
     })
-    local esc = M.place_escape(screen_row, screen_col, payload)
+    local esc = M.place_escape(screen_row, screen_col, payload, opts)
     M.write_escape(esc)
     return {
       backend = "kitty",
       kitty_id = kitty_id,
       payload = payload,
       escape = esc,
+      cell_w = cell_w,
+      cell_h = cell_h,
     }
   elseif backend == "iterm2" then
-    local target_w = math.min(cols * cell_w, 800)
-    local target_h = math.min(rows * cell_h, 800)
+    local target_w = math.min(cols * cell_w, 1600)
+    local target_h = math.min(rows * cell_h, 1600)
     local png_bytes = ensure_png_bytes(rendered, scroll_px, view_h, target_w, target_h)
     local payload = M.encode_iterm2(png_bytes, {
       cols = cols,
       rows = rows,
     })
-    local esc = M.place_escape(screen_row, screen_col, payload)
+    local esc = M.place_escape(screen_row, screen_col, payload, opts)
     M.write_escape(esc)
     return {
       backend = "iterm2",
       payload = payload,
       escape = esc,
+      cell_w = cell_w,
+      cell_h = cell_h,
     }
   end
   return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Optional persistent native frame host (`host_cmd` pipe over `jobstart`)
+-- ---------------------------------------------------------------------------
+
+--- Resolve the configured native frame host command (`host_cmd`), or nil.
+function M.resolve_host_cmd(opts)
+  opts = opts or {}
+  local cmd = opts.host_cmd
+  if cmd == nil and state.opts then
+    cmd = state.opts.host_cmd or state.opts.graphics_host_cmd
+  end
+  if cmd == nil then
+    local env_cmd = vim.env.CODETRACER_GRAPHICS_HOST
+    if env_cmd and env_cmd ~= "" then
+      cmd = env_cmd
+    end
+  end
+  if cmd == false or cmd == nil or cmd == "" then
+    return nil
+  end
+  if type(cmd) == "string" then
+    cmd = { cmd }
+  end
+  if type(cmd) ~= "table" or #cmd == 0 or type(cmd[1]) ~= "string" then
+    return nil
+  end
+  if vim.fn.executable(cmd[1]) ~= 1 then
+    return nil
+  end
+  return cmd
+end
+
+--- Return live status and timing stats for the persistent native frame host.
+function M.host_status()
+  return {
+    running = M._host.job ~= nil,
+    job = M._host.job,
+    cmd = M._host.cmd,
+    pending_req = M._host.pending_req,
+    last_enc_us = M._host.last_enc_us,
+    last_bytes = M._host.last_bytes,
+    frames_rendered = M._host.frames_rendered,
+  }
+end
+
+--- Stop the persistent native frame host subprocess if running.
+function M.stop_host()
+  local job = M._host.job
+  M._host.job = nil
+  M._host.cmd = nil
+  M._host.stdout_buf = ""
+  M._host.pending_req = 0
+  M._host.pending_meta = {}
+  if job then
+    pcall(vim.fn.chansend, job, "QUIT\n")
+    pcall(vim.fn.jobstop, job)
+  end
+end
+
+--- Start the persistent native frame host subprocess over `jobstart`.
+--- Protocol:
+---   stdin:  `RENDER <id> <kind> <tick> <phase_ms> <w> <h> <crop_y> <crop_h> <backend> <row> <col> <sync> <pal>`
+---   stdout: `OK <id> <enc_us> <raw_bytes> <base64_payload>`
+function M.start_host(opts)
+  opts = opts or {}
+  local cmd = M.resolve_host_cmd(opts)
+  if cmd == nil then
+    return nil
+  end
+  if M._host.job and vim.deep_equal(M._host.cmd, cmd) then
+    return M._host.job
+  end
+  if M._host.job then
+    M.stop_host()
+  end
+
+  M._host.stdout_buf = ""
+  M._host.pending_req = 0
+  M._host.pending_meta = {}
+  M._host.cmd = cmd
+  M._host.on_frame = opts.on_frame or M._host.on_frame
+
+  local job = vim.fn.jobstart(cmd, {
+    stdout_buffered = false,
+    on_stdout = function(_, data)
+      if not data then
+        return
+      end
+      for idx, chunk in ipairs(data) do
+        if idx == 1 then
+          M._host.stdout_buf = M._host.stdout_buf .. chunk
+        else
+          local line = M._host.stdout_buf
+          M._host.stdout_buf = chunk
+          if line ~= "" then
+            local id, enc_us, raw_len, b64 = line:match("^OK%s+(%S+)%s+(%d+)%s+(%d+)%s+(%S+)")
+            if id and b64 then
+              M._host.pending_req = math.max(0, M._host.pending_req - 1)
+              M._host.last_enc_us = tonumber(enc_us) or 0
+              M._host.last_bytes = tonumber(raw_len) or 0
+              M._host.frames_rendered = M._host.frames_rendered + 1
+              local meta = M._host.pending_meta[id]
+              M._host.pending_meta[id] = nil
+              local occluded = meta
+                and (meta.backend == "sixel" or meta.backend == "iterm2")
+                and meta.rect ~= nil
+                and M.has_overlapping_float(meta.rect)
+              if not occluded then
+                local esc = vim.base64 and vim.base64.decode and vim.base64.decode(b64) or nil
+                if esc and esc ~= "" then
+                  M.write_escape(esc)
+                end
+                local cb = (meta and meta.on_frame) or M._host.on_frame
+                if type(cb) == "function" then
+                  pcall(cb, {
+                    id = id,
+                    enc_us = M._host.last_enc_us,
+                    raw_bytes = M._host.last_bytes,
+                    escape = esc,
+                  })
+                end
+              end
+            end
+          end
+        end
+      end
+    end,
+    on_exit = function(j)
+      if M._host.job == j then
+        M._host.job = nil
+        M._host.pending_req = 0
+        M._host.pending_meta = {}
+      end
+    end,
+  })
+  if type(job) ~= "number" or job <= 0 then
+    M._host.job = nil
+    M._host.cmd = nil
+    return nil
+  end
+  M._host.job = job
+  return job
+end
+
+--- Dispatch one frame render request to the persistent native frame host.
+--- Returns `true` when sent, or `false` when no host is configured/available.
+function M.render_via_host(req)
+  req = req or {}
+  local job = M.start_host(req)
+  if not job then
+    return false
+  end
+  local id = tostring(req.id or "frame")
+  local kind = tostring(req.kind or "vivafolio")
+  local tick = math.floor(req.tick or 0)
+  local phase_ms = req.phase_ms
+  if phase_ms == nil then
+    phase_ms = math.floor((UV.hrtime() / 1e6) - M._host.start_ms)
+  end
+  local backend = req.backend or "sixel"
+  local host_backend = (backend == "octant" or backend == "halfblock") and "halfblock" or "sixel"
+  local px_w = math.max(24, math.floor(req.px_w or 320))
+  local px_h = math.max(16, math.floor(req.px_h or 96))
+  local crop_top_px = math.max(0, math.min(px_h - 1, math.floor(req.crop_top_px or 0)))
+  local crop_h_px = math.max(1, math.min(px_h - crop_top_px, math.floor(req.crop_h_px or px_h)))
+  local screen_row = math.max(1, math.floor(req.screen_row or 1))
+  local screen_col = math.max(1, math.floor(req.screen_col or 1))
+  local sync_flag = M.sync_output_enabled(req) and 1 or 0
+  local palette = tostring(req.palette or "666")
+
+  M._host.pending_meta[id] = {
+    backend = backend,
+    rect = req.rect,
+    on_frame = req.on_frame,
+  }
+  local line = ("RENDER %s %s %d %d %d %d %d %d %s %d %d %d %s\n"):format(
+    id,
+    kind,
+    tick,
+    math.floor(phase_ms),
+    px_w,
+    px_h,
+    crop_top_px,
+    crop_h_px,
+    host_backend,
+    screen_row,
+    screen_col,
+    sync_flag,
+    palette
+  )
+  M._host.pending_req = M._host.pending_req + 1
+  vim.fn.chansend(job, line)
+  return true
 end
 
 -- ---------------------------------------------------------------------------
@@ -1188,8 +1675,20 @@ function M.clear_window(win)
   end
 end
 
+local function stop_resize_timer()
+  if M._resize_timer then
+    pcall(function()
+      M._resize_timer:stop()
+      M._resize_timer:close()
+    end)
+    M._resize_timer = nil
+  end
+end
+
 --- Clear every active placement across all buffers (called on VimLeavePre).
 function M.clear_all()
+  stop_resize_timer()
+  M.stop_host()
   local bufs = vim.tbl_keys(M._placements)
   for _, buf in ipairs(bufs) do
     M.clear_buffer(buf)
@@ -1212,17 +1711,85 @@ local function blank_virt_lines(rows, alt_text)
   return lines
 end
 
---- Compute the visual screen row (relative to window top, 0-based) where a
---- nested graphic anchored below 1-based `anchor_line` begins, accounting for
---- `topline` and any earlier nested graphics' virtual lines.
-local function nested_relative_row(pane, anchor_line, topline)
-  local rel = (anchor_line - topline) + 1
-  for _, entry in pairs(pane.nested_graphics or {}) do
-    if entry.line < anchor_line and entry.line >= topline then
-      rel = rel + entry.height_rows
-    end
+--- Compute exact screen rectangle and top/bottom partial-visibility pixel crop
+--- for a `rows`-tall `virt_lines` block anchored below 1-based `lnum` in `win`.
+--- Uses `screenpos(win, lnum, 1)` + `screenpos(win, lnum + 1, 1)` + `getwininfo(win)`
+--- so blocks partially scrolled off EITHER the top OR the bottom edge crop cleanly.
+function M.compute_inline_clip(win, buf, lnum, rows, opts)
+  opts = opts or {}
+  if win == nil or not vim.api.nvim_win_is_valid(win) then
+    return nil
   end
-  return rel
+  if buf == nil or not vim.api.nvim_buf_is_valid(buf) then
+    return nil
+  end
+  local info = vim.fn.getwininfo(win)[1]
+  if not info then
+    return nil
+  end
+
+  local win_top = info.winrow + (info.winbar or 0)
+  local win_bot = win_top + info.height - 1
+  local textoff = info.textoff or 0
+  local text_col = info.wincol + textoff
+  local avail_cols = math.max(1, info.width - textoff)
+  local cols = opts.width_cols and math.min(math.max(1, math.floor(opts.width_cols)), avail_cols) or avail_cols
+
+  local line_count = vim.api.nvim_buf_line_count(buf)
+  lnum = math.max(1, math.min(line_count, math.floor(lnum or 1)))
+  rows = math.max(1, math.floor(rows or 1))
+
+  local pos_cur = vim.fn.screenpos(win, lnum, 1)
+  local pos_next = (lnum < line_count) and vim.fn.screenpos(win, lnum + 1, 1) or { row = 0 }
+
+  local first_vrow
+  if pos_next and pos_next.row and pos_next.row > 0 then
+    first_vrow = pos_next.row - rows
+  elseif pos_cur and pos_cur.row and pos_cur.row > 0 then
+    first_vrow = pos_cur.row + 1
+  else
+    return nil
+  end
+
+  local vis_top = math.max(win_top, first_vrow)
+  local vis_bot = math.min(win_bot, first_vrow + rows - 1)
+  if vis_top > vis_bot then
+    return nil
+  end
+
+  local crop_top_rows = vis_top - first_vrow
+  local crop_rows = vis_bot - vis_top + 1
+  local crop_bottom_rows = math.max(0, rows - crop_top_rows - crop_rows)
+
+  local backend = opts.backend or "sixel"
+  local cell_w, cell_h
+  if opts.cell_px_w and opts.cell_px_h then
+    local scaled = M.scale_cell_size(opts.cell_px_w, opts.cell_px_h, backend)
+    cell_w, cell_h = scaled.cell_w, scaled.cell_h
+  else
+    local detected = M.detect_cell_size(backend)
+    cell_w = opts.cell_px_w or detected.cell_w
+    cell_h = opts.cell_px_h or detected.cell_h
+  end
+
+  return {
+    screen_row = vis_top,
+    screen_col = text_col,
+    cols = cols,
+    rows = rows,
+    vis_rows = crop_rows,
+    crop_top_rows = crop_top_rows,
+    crop_bottom_rows = crop_bottom_rows,
+    cell_w = cell_w,
+    cell_h = cell_h,
+    px_w = cols * cell_w,
+    px_h = rows * cell_h,
+    crop_top_px = crop_top_rows * cell_h,
+    crop_h_px = crop_rows * cell_h,
+    vis_start = vis_top - win_top,
+    win_top = win_top,
+    win_bot = win_bot,
+  }
 end
 
 local function paint_nested_entry(pane, entry, win)
@@ -1232,48 +1799,67 @@ local function paint_nested_entry(pane, entry, win)
   end
   local line_count = vim.api.nvim_buf_line_count(buf)
   local anchor_line = math.max(1, math.min(line_count, math.floor(entry.line or 1)))
+  if entry.extmark_id then
+    local mark = vim.api.nvim_buf_get_extmark_by_id(buf, M.nested_ns, entry.extmark_id, {})
+    if mark and mark[1] ~= nil then
+      anchor_line = math.max(1, math.min(line_count, mark[1] + 1))
+    end
+  end
   entry.line = anchor_line
 
   local backend = entry.backend or M.resolve_backend() or M.detect_backend(vim.env, false)
   local rect = win and M.window_rect(win) or nil
-  local cols = entry.width_cols or (rect and rect.width) or math.max(1, pane.width or 40)
-  if rect then
-    cols = math.min(cols, rect.width)
-  end
   local rows = math.max(1, math.floor(entry.height_rows or 6))
+  local cell_info
+  if entry.cell_px_w and entry.cell_px_h then
+    cell_info = M.scale_cell_size(entry.cell_px_w, entry.cell_px_h, backend)
+  else
+    cell_info = M.detect_cell_size(backend)
+  end
+  local cell_w, cell_h = cell_info.cell_w, cell_info.cell_h
 
-  if entry.rendered == nil then
+  local avail_cols = rect and math.max(1, rect.width - (rect.textoff or 0)) or math.max(1, pane.width or 40)
+  local cols = entry.width_cols and math.min(entry.width_cols, avail_cols) or avail_cols
+
+  local host_kind = entry.spec and (entry.spec.host_kind or entry.spec.kind)
+  local use_host = host_kind ~= nil and M.resolve_host_cmd(entry.spec) ~= nil
+
+  if not use_host and entry.rendered == nil then
     entry.rendered = M.render_source(entry.spec, {
-      px_width = cols * (entry.cell_px_w or 8),
-      px_height = rows * (entry.cell_px_h or 16),
+      px_width = cols * cell_w,
+      px_height = rows * cell_h,
       theme = entry.theme or "dark",
       use_renderer = entry.spec.use_renderer,
     })
   end
 
-  if backend == "octant" then
+  if backend == "octant" and not use_host then
     local res = M.emit_graphic("octant", entry.rendered, {
       cols = cols,
       rows = rows,
       scroll_px = entry.scroll_px or 0,
-      cell_px_w = entry.cell_px_w or 8,
-      cell_px_h = entry.cell_px_h or 16,
+      cell_px_w = cell_w,
+      cell_px_h = cell_h,
+      already_scaled = true,
     })
     entry.extmark_id = vim.api.nvim_buf_set_extmark(buf, M.nested_ns, anchor_line - 1, 0, {
       id = entry.extmark_id,
       virt_lines = res.virt_lines,
       virt_lines_above = false,
+      right_gravity = true,
     })
     entry.visible = rect ~= nil and anchor_line >= rect.topline and anchor_line <= rect.botline
+    entry.hidden_by_float = false
     entry.last_backend = "octant"
     return
   end
 
-  -- Reserve clean virtual lines so panel text flows cleanly above and below.
+  -- Reserve clean virtual lines so panel/code text flows cleanly above and below.
   entry.extmark_id = vim.api.nvim_buf_set_extmark(buf, M.nested_ns, anchor_line - 1, 0, {
     id = entry.extmark_id,
     virt_lines = blank_virt_lines(rows, entry.alt_text),
     virt_lines_above = false,
+    right_gravity = true,
   })
 
   if rect == nil then
@@ -1282,14 +1868,18 @@ local function paint_nested_entry(pane, entry, win)
       entry.kitty_id = nil
     end
     entry.visible = false
+    entry.hidden_by_float = false
     return
   end
 
-  -- Viewport visibility culling: hide nested graphics scrolled outside [topline .. botline]
-  -- or whose virtual rows fall completely outside the window height.
-  local rel_top = nested_relative_row(pane, anchor_line, rect.topline)
-  local rel_bot = rel_top + rows - 1
-  if anchor_line < rect.topline or rel_top >= rect.height or rel_bot < 0 then
+  -- Exact top/bottom partial-visibility clipping via screenpos + getwininfo.
+  local clip = M.compute_inline_clip(win, buf, anchor_line, rows, {
+    width_cols = entry.width_cols,
+    backend = backend,
+    cell_px_w = entry.cell_px_w,
+    cell_px_h = entry.cell_px_h,
+  })
+  if clip == nil or clip.vis_rows <= 0 then
     if entry.kitty_id then
       M.write_escape(M.encode_kitty_delete(entry.kitty_id))
       entry.kitty_id = nil
@@ -1299,29 +1889,87 @@ local function paint_nested_entry(pane, entry, win)
       entry.image_obj = nil
     end
     entry.visible = false
-    track_placement(buf, entry.id, { win = win, visible = false })
+    entry.hidden_by_float = false
+    entry.clip = nil
+    track_placement(buf, entry.id, { win = win, visible = false, backend = backend })
     return
   end
 
-  local clip_top = math.max(0, -rel_top)
-  local vis_start = math.max(0, rel_top)
-  local vis_end = math.min(rect.height - 1, rel_bot)
-  local vis_rows = vis_end - vis_start + 1
-  if vis_rows <= 0 then
+  local screen_row = clip.screen_row
+  local screen_col = clip.screen_col
+  local vis_rows = clip.vis_rows
+  cols = clip.cols
+  local target_rect = {
+    row = screen_row,
+    col = screen_col,
+    width = cols,
+    height = vis_rows,
+  }
+
+  -- Floating-popup / hover collision handling: auto-hide Sixel & iTerm2 under
+  -- any overlapping floating window so popup text stays crystal clear.
+  if (backend == "sixel" or backend == "iterm2") and M.has_overlapping_float(target_rect) then
     entry.visible = false
+    entry.hidden_by_float = true
+    entry.screen_row = screen_row
+    entry.screen_col = screen_col
+    entry.visible_rows = vis_rows
+    entry.clip = clip
+    track_placement(buf, entry.id, {
+      win = win,
+      visible = false,
+      hidden_by_float = true,
+      backend = backend,
+      rect = target_rect,
+    })
     return
   end
+  entry.hidden_by_float = false
 
-  local cell_h = entry.cell_px_h or 16
-  local effective_scroll = (entry.scroll_px or 0) + clip_top * cell_h
-  local screen_row = rect.row + vis_start
-  local screen_col = rect.col
+  local effective_scroll = (entry.scroll_px or 0) + clip.crop_top_px
+
+  if use_host then
+    if entry.kitty_id then
+      M.write_escape(M.encode_kitty_delete(entry.kitty_id))
+      entry.kitty_id = nil
+    end
+    M.render_via_host({
+      id = entry.id,
+      kind = host_kind,
+      tick = entry.spec.tick or 0,
+      phase_ms = entry.spec.phase_ms,
+      px_w = clip.px_w,
+      px_h = clip.px_h,
+      crop_top_px = clip.crop_top_px,
+      crop_h_px = clip.crop_h_px,
+      backend = backend,
+      screen_row = screen_row,
+      screen_col = screen_col,
+      sync_output = entry.spec.sync_output,
+      palette = entry.spec.palette,
+      host_cmd = entry.spec.host_cmd,
+      rect = target_rect,
+      on_frame = entry.spec.on_frame,
+    })
+    entry.last_backend = backend
+    entry.visible = true
+    entry.screen_row = screen_row
+    entry.screen_col = screen_col
+    entry.visible_rows = vis_rows
+    entry.clip = clip
+    track_placement(buf, entry.id, {
+      win = win,
+      visible = true,
+      backend = backend,
+      rect = target_rect,
+    })
+    return
+  end
 
   if backend == "image.nvim" then
     local mod = image_nvim_module()
     if mod then
-      local png_bytes =
-        ensure_png_bytes(entry.rendered, effective_scroll, vis_rows * cell_h, cols * 8, vis_rows * cell_h)
+      local png_bytes = ensure_png_bytes(entry.rendered, effective_scroll, clip.crop_h_px, clip.px_w, clip.crop_h_px)
       if png_bytes then
         local path = entry.temp_path or (vim.fn.tempname() .. ".png")
         local f = io.open(path, "wb")
@@ -1336,7 +1984,7 @@ local function paint_nested_entry(pane, entry, win)
             window = win,
             buffer = buf,
             x = 0,
-            y = vis_start,
+            y = clip.vis_start,
             width = cols,
             height = vis_rows,
           })
@@ -1352,9 +2000,12 @@ local function paint_nested_entry(pane, entry, win)
       entry.screen_row = screen_row
       entry.screen_col = screen_col
       entry.visible_rows = vis_rows
+      entry.clip = clip
       track_placement(buf, entry.id, {
         win = win,
         visible = true,
+        backend = backend,
+        rect = target_rect,
         image_obj = entry.image_obj,
         temp_path = entry.temp_path,
       })
@@ -1371,12 +2022,14 @@ local function paint_nested_entry(pane, entry, win)
     cols = cols,
     rows = vis_rows,
     scroll_px = effective_scroll,
-    view_h = vis_rows * cell_h,
+    view_h = clip.crop_h_px,
     screen_row = screen_row,
     screen_col = screen_col,
     kitty_id = entry.kitty_id,
-    cell_px_w = entry.cell_px_w or 8,
-    cell_px_h = cell_h,
+    cell_px_w = clip.cell_w,
+    cell_px_h = clip.cell_h,
+    already_scaled = true,
+    sync_output = entry.spec and entry.spec.sync_output,
   })
   entry.kitty_id = res and res.kitty_id or nil
   entry.last_backend = backend
@@ -1385,10 +2038,13 @@ local function paint_nested_entry(pane, entry, win)
   entry.screen_row = screen_row
   entry.screen_col = screen_col
   entry.visible_rows = vis_rows
+  entry.clip = clip
   track_placement(buf, entry.id, {
     win = win,
     kitty_id = entry.kitty_id,
     visible = true,
+    backend = backend,
+    rect = target_rect,
   })
 end
 
@@ -1415,8 +2071,8 @@ function M.show_nested(session, pane, spec)
   entry.alt_text = spec.alt_text
   entry.backend = spec.backend
   entry.theme = spec.theme
-  entry.cell_px_w = spec.cell_px_w or 8
-  entry.cell_px_h = spec.cell_px_h or 16
+  entry.cell_px_w = spec.cell_px_w
+  entry.cell_px_h = spec.cell_px_h
   entry.spec = spec
   entry.rendered = nil
   pane.nested_graphics[id] = entry
@@ -1511,16 +2167,104 @@ function M.refresh_window(win)
   end
 end
 
---- Register autocmds for scroll re-anchoring and placement cleanup.
+--- Re-evaluate Sixel/iTerm2 floating-window overlap across all windows and
+--- registered listeners (e.g. `:CodeTracerGraphics`).
+function M.handle_float_change()
+  local had_hidden = false
+  local newly_hidden = false
+  local restored = false
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) then
+      local buf = vim.api.nvim_win_get_buf(win)
+      local pane = M._pane_by_buf and M._pane_by_buf[buf] or nil
+      if pane and pane.nested_graphics then
+        for _, entry in pairs(pane.nested_graphics) do
+          if entry.hidden_by_float then
+            had_hidden = true
+          end
+        end
+        M.refresh_window(win)
+        for _, entry in pairs(pane.nested_graphics) do
+          if entry.hidden_by_float then
+            newly_hidden = true
+          elseif had_hidden and entry.visible then
+            restored = true
+          end
+        end
+      end
+    end
+  end
+  for _, fn in pairs(M._float_listeners) do
+    local ok, changed = pcall(fn)
+    if ok and changed == "hidden" then
+      newly_hidden = true
+    elseif ok and changed == "restored" then
+      restored = true
+    end
+  end
+  if (newly_hidden or restored) and #vim.api.nvim_list_uis() > 0 then
+    pcall(vim.cmd, "redraw!")
+    if restored then
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        M.refresh_window(win)
+      end
+      for _, fn in pairs(M._float_listeners) do
+        pcall(fn, true)
+      end
+    end
+  end
+end
+
+--- Schedule a debounced clear-and-repaint after window/terminal resize (default 60 ms).
+function M.schedule_resize_repaint(delay_ms)
+  local delay = delay_ms or (state.opts and state.opts.graphics_resize_debounce_ms) or M.RESIZE_DEBOUNCE_MS
+  if M._resize_timer == nil then
+    M._resize_timer = UV.new_timer()
+  else
+    pcall(M._resize_timer.stop, M._resize_timer)
+  end
+  M._resize_timer:start(
+    delay,
+    0,
+    vim.schedule_wrap(function()
+      M.detect_raw_cell_size({ refresh = true })
+      if #vim.api.nvim_list_uis() > 0 then
+        pcall(vim.cmd, "redraw!")
+      end
+      for _, win in ipairs(vim.api.nvim_list_wins()) do
+        M.refresh_window(win)
+      end
+    end)
+  )
+end
+
+--- Register autocmds for scroll re-anchoring, debounced resize, float collision,
+--- and placement cleanup.
 function M.attach(group)
   local grp = group or vim.api.nvim_create_augroup("codetracer.images", { clear = true })
   M._attached = true
-  vim.api.nvim_create_autocmd({ "WinScrolled", "WinResized", "VimResized" }, {
+  vim.api.nvim_create_autocmd({ "WinScrolled", "BufWinEnter" }, {
     group = grp,
     callback = function()
       for _, win in ipairs(vim.api.nvim_list_wins()) do
         M.refresh_window(win)
       end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = grp,
+    callback = function()
+      M.schedule_resize_repaint()
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinNew", {
+    group = grp,
+    callback = function()
+      vim.schedule(function()
+        if #M.floating_windows() > 0 then
+          M.handle_float_change()
+        end
+      end)
     end,
   })
   vim.api.nvim_create_autocmd("WinClosed", {
@@ -1530,6 +2274,9 @@ function M.attach(group)
       if win then
         M.clear_window(win)
       end
+      vim.defer_fn(function()
+        M.handle_float_change()
+      end, 30)
     end,
   })
   vim.api.nvim_create_autocmd({ "BufHidden", "BufWipeout" }, {

@@ -280,4 +280,240 @@ t.case(":CodeTracerGraphics panel opens, scrolls, cycles backends/themes/views, 
   images.set_writer(nil)
 end)
 
+t.case("Retina HiDPI cell-size auto-detection scales Sixel ÷2 while preserving Kitty/iTerm2 resolution", function()
+  local cw, ch = images.parse_tmux_cell_size("14 34\n")
+  t.eq(cw, 14, "parsed tmux client_cell_width")
+  t.eq(ch, 34, "parsed tmux client_cell_height")
+
+  -- Retina 14x34 -> Sixel gets 7x17 logical points, Kitty & iTerm2 preserve full 14x34!
+  local sixel_sz = images.detect_cell_size("sixel", { tmux_output = "14 34\n" })
+  t.eq(sixel_sz.hidpi, 2, "Retina detected when cell_h >= 26")
+  t.eq(sixel_sz.cell_w, 7, "sixel logical cell width = 14 / 2")
+  t.eq(sixel_sz.cell_h, 17, "sixel logical cell height = 34 / 2")
+  t.eq(sixel_sz.source, "tmux", "source tracked as tmux")
+
+  local kitty_sz = images.detect_cell_size("kitty", { tmux_output = "14 34\n" })
+  t.eq(kitty_sz.hidpi, 2, "Retina flagged on kitty")
+  t.eq(kitty_sz.cell_w, 14, "kitty preserves full physical width")
+  t.eq(kitty_sz.cell_h, 34, "kitty preserves full physical height")
+
+  local iterm_sz = images.detect_cell_size("iterm2", { tmux_output = "14 34\n" })
+  t.eq(iterm_sz.cell_w, 14, "iterm2 preserves full physical width")
+  t.eq(iterm_sz.cell_h, 34, "iterm2 preserves full physical height")
+
+  -- Non-Retina 9x18 stays 1x across all backends.
+  local std_sz = images.scale_cell_size(9, 18, "sixel")
+  t.eq(std_sz.hidpi, 1, "standard DPI is 1x")
+  t.eq(std_sz.cell_w, 9, "standard width unchanged")
+  t.eq(std_sz.cell_h, 18, "standard height unchanged")
+
+  -- Stale SSH TIOCGWINSZ ypixel guard (e.g. 14x99 clamped before Retina scaling).
+  local guarded = images.scale_cell_size(14, 99, "sixel")
+  t.eq(guarded.hidpi, 2, "guarded Retina height triggers 2x")
+  t.check(guarded.cell_h >= 12 and guarded.cell_h <= 20, "guarded sixel height is sane")
+end)
+
+t.case("DEC Synchronized Output wraps terminal emissions by default and respects sync_output=false", function()
+  local prev = state.opts.sync_output
+  state.opts.sync_output = nil
+  t.eq(images.sync_output_enabled(), true, "sync_output defaults to true")
+
+  local framed = images.place_escape(3, 5, "PAYLOAD")
+  t.check(framed:sub(1, #images.SYNC_BEGIN) == images.SYNC_BEGIN, "starts with CSI ? 2026 h")
+  t.check(framed:sub(-#images.SYNC_END) == images.SYNC_END, "ends with CSI ? 2026 l")
+  t.check(framed:find(ESC .. "[s" .. ESC .. "[3;5HPAYLOAD" .. ESC .. "[u", 1, true) ~= nil, "contains CUP framing")
+  -- Idempotent: wrapping an already-wrapped payload does not double-wrap.
+  t.eq(images.wrap_sync_output(framed), framed, "wrap_sync_output does not double-wrap")
+
+  -- Explicit opt-out per call and globally.
+  local plain = images.place_escape(3, 5, "PAYLOAD", { sync_output = false })
+  t.check(plain:find(images.SYNC_BEGIN, 1, true) == nil, "per-call sync_output=false omits 2026h")
+  state.opts.sync_output = false
+  local global_plain = images.place_escape(3, 5, "PAYLOAD")
+  t.check(global_plain:find(images.SYNC_BEGIN, 1, true) == nil, "state.opts.sync_output=false omits 2026h")
+
+  state.opts.sync_output = prev
+end)
+
+t.case("inline virt_lines clipping crops both partially scrolled-off top and bottom blocks", function()
+  local buf = vim.api.nvim_create_buf(false, true)
+  local lines = {}
+  for i = 1, 30 do
+    lines[i] = ("let x%02d = %d"):format(i, i)
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  local win = vim.api.nvim_open_win(buf, true, { split = "below", height = 10 })
+  vim.wo[win].number = true
+  vim.wo[win].wrap = false
+
+  local ns = vim.api.nvim_create_namespace("ct_test_inline_clip")
+  local vlines = {}
+  for r = 1, 5 do
+    vlines[r] = { { " ", "Normal" } }
+  end
+  vim.api.nvim_buf_set_extmark(buf, ns, 4, 0, {
+    virt_lines = vlines,
+    virt_lines_above = false,
+  })
+
+  -- Case 1: Partially scrolled off the TOP (line 5 off-screen, 2 of 5 virt_lines visible above line 6).
+  vim.api.nvim_win_call(win, function()
+    vim.fn.winrestview({ topline = 6, topfill = 2, lnum = 6 })
+  end)
+  vim.cmd("redraw")
+  local top_clip = images.compute_inline_clip(win, buf, 5, 5, { backend = "sixel", cell_px_w = 14, cell_px_h = 34 })
+  t.check(top_clip ~= nil, "partially visible top block is NOT culled")
+  t.eq(top_clip.crop_top_rows, 3, "top 3 rows cropped off")
+  t.eq(top_clip.vis_rows, 2, "bottom 2 rows remain visible at window top")
+  t.eq(top_clip.crop_bottom_rows, 0, "no bottom rows cropped")
+  t.eq(top_clip.cell_w, 7, "Retina sixel logical width applied")
+  t.eq(top_clip.cell_h, 17, "Retina sixel logical height applied")
+  t.eq(top_clip.crop_top_px, 3 * 17, "crop_top_px = 3 * 17")
+  t.eq(top_clip.crop_h_px, 2 * 17, "crop_h_px = 2 * 17")
+  t.eq(top_clip.screen_row, top_clip.win_top, "top-clipped block pins to window top")
+
+  -- Case 2: Partially scrolled off the BOTTOM (height=7, lines 1..5 occupy rows 1..5 -> only 2 of 5 virt_lines fit).
+  vim.api.nvim_win_set_height(win, 7)
+  vim.api.nvim_win_call(win, function()
+    vim.fn.winrestview({ topline = 1, topfill = 0, lnum = 5 })
+  end)
+  vim.cmd("redraw")
+  local bot_clip = images.compute_inline_clip(win, buf, 5, 5, { backend = "sixel", cell_px_w = 14, cell_px_h = 34 })
+  t.check(bot_clip ~= nil, "partially visible bottom block is NOT culled")
+  t.eq(bot_clip.crop_top_rows, 0, "no top rows cropped")
+  t.eq(bot_clip.vis_rows, 2, "only 2 of 5 virt_lines fit before win_bot")
+  t.eq(bot_clip.crop_bottom_rows, 3, "bottom 3 rows cropped cleanly")
+  t.eq(bot_clip.crop_h_px, 2 * 17, "bottom crop_h_px = 2 * 17")
+
+  vim.api.nvim_win_close(win, true)
+  pcall(vim.api.nvim_buf_delete, buf, { force = true })
+end)
+
+t.case("floating popup collision hides Sixel/iTerm2 and restores cleanly on WinClosed", function()
+  local emitted = {}
+  images.set_writer(function(bytes)
+    emitted[#emitted + 1] = bytes
+  end)
+
+  local st = panel.open("tall", { backend = "sixel", use_renderer = false, width = 50 })
+  local prect = images.window_rect(st.win)
+  t.eq(st.hidden_by_float, false, "panel initially visible")
+
+  -- Open an overlapping floating hover window right over the panel.
+  local fbuf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(fbuf, 0, -1, false, { " Hover popup ", " covers sixel " })
+  local fwin = vim.api.nvim_open_win(fbuf, false, {
+    relative = "editor",
+    row = prect.row,
+    col = prect.col,
+    width = 24,
+    height = 3,
+    style = "minimal",
+    border = "rounded",
+  })
+  t.check(images.has_overlapping_float(prect), "overlapping float detected")
+  images.handle_float_change()
+  t.eq(st.hidden_by_float, true, "panel auto-hidden under overlapping float")
+
+  emitted = {}
+  panel.render(false)
+  t.eq(#emitted, 0, "sixel emission suppressed while overlapped by float")
+
+  -- Close float -> WinClosed restores panel cleanly!
+  vim.api.nvim_win_close(fwin, true)
+  t.sleep(60)
+  t.eq(st.hidden_by_float, false, "panel restored after float closes")
+  t.check(table.concat(emitted):find(ESC .. "P9;0q", 1, true) ~= nil, "sixel repainted after float closes")
+
+  pcall(vim.api.nvim_buf_delete, fbuf, { force = true })
+  panel.close()
+  images.set_writer(nil)
+end)
+
+t.case("60ms debounced resize coalesces bursts into one repaint", function()
+  -- Drain any pending timers from prior window closes first.
+  t.sleep(80)
+  local orig_refresh = images.refresh_window
+  local calls = 0
+  images.refresh_window = function()
+    calls = calls + 1
+  end
+  images.schedule_resize_repaint(40)
+  images.schedule_resize_repaint(40)
+  images.schedule_resize_repaint(40)
+  t.eq(calls, 0, "repaint not fired synchronously during resize burst")
+  t.wait_for(function()
+    return calls > 0
+  end, 500, "debounced resize repaint")
+  t.sleep(60)
+  t.eq(calls, #vim.api.nvim_list_wins(), "burst coalesced into a single pass over live windows")
+  images.refresh_window = orig_refresh
+end)
+
+t.case("optional persistent native frame host pipes RENDER requests and decodes OK responses", function()
+  local emitted = {}
+  local received = nil
+  images.set_writer(function(bytes)
+    emitted[#emitted + 1] = bytes
+  end)
+
+  -- Portable Python 3 mock implementing the ct-gfx-host stdin/stdout line protocol.
+  local mock_script = vim.fn.tempname() .. "_host.py"
+  local f = assert(io.open(mock_script, "wb"))
+  f:write([[
+import base64, sys
+for line in sys.stdin:
+    s = line.strip()
+    if s == "QUIT":
+        break
+    parts = s.split()
+    if len(parts) >= 12 and parts[0] == "RENDER":
+        bid, kind, row, col, sync = parts[1], parts[2], parts[10], parts[11], parts[12]
+        pre = "\x1b[?2026h" if sync == "1" else ""
+        post = "\x1b[?2026l" if sync == "1" else ""
+        payload = f"{pre}\x1b[s\x1b[{row};{col}H\x1bP9;0qMOCK:{kind}\x1b\\\x1b[u{post}"
+        b64 = base64.b64encode(payload.encode()).decode()
+        sys.stdout.write(f"OK {bid} 420 {len(payload)} {b64}\n")
+        sys.stdout.flush()
+]])
+  f:close()
+
+  local sent = images.render_via_host({
+    host_cmd = { "python3", mock_script },
+    id = "b1",
+    kind = "vivafolio",
+    tick = 7,
+    px_w = 280,
+    px_h = 85,
+    crop_top_px = 0,
+    crop_h_px = 85,
+    backend = "sixel",
+    screen_row = 4,
+    screen_col = 10,
+    sync_output = true,
+    on_frame = function(info)
+      received = info
+    end,
+  })
+  t.eq(sent, true, "render_via_host dispatched request")
+  t.wait_for(function()
+    return received ~= nil
+  end, 2000, "native frame host response")
+
+  t.check(received ~= nil, "host responded with decoded frame")
+  t.eq(received.id, "b1", "frame id matches")
+  t.eq(received.enc_us, 420, "enc_us parsed")
+  local out = table.concat(emitted)
+  t.check(out:find(images.SYNC_BEGIN, 1, true) ~= nil, "host frame wrapped in sync output")
+  t.check(out:find("MOCK:vivafolio", 1, true) ~= nil, "host rendered requested kind")
+  local st = images.host_status()
+  t.eq(st.running, true, "host stays persistent across frames")
+  t.check(st.frames_rendered >= 1, "host frame counter incremented")
+
+  images.stop_host()
+  t.eq(images.host_status().running, false, "stop_host tears down subprocess cleanly")
+  pcall(os.remove, mock_script)
+  images.set_writer(nil)
+end)
+
 t.run()

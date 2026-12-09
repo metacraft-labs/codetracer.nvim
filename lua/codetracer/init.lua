@@ -37,6 +37,10 @@ M.defaults = {
   images_backend = "auto",
   --- Optional path to CodeTracer's Rich HTML renderer (`ct-md-tui` / `ct-rich-render`).
   graphics_renderer = nil,
+  --- Wrap terminal graphics escapes in DEC Synchronized Output (`CSI ? 2026 h/l`).
+  sync_output = true,
+  --- Optional persistent native frame host command (e.g. `ct-gfx-host`) piped over `jobstart`.
+  host_cmd = nil,
   --- Panel roles (§E8): `fileTree = "editor"` cedes the file tree to your own
   --- (netrw, nvim-tree, neo-tree, oil.nvim): CodeTracer's file pane is then
   --- left out of the layouts, and `:CodeTracer sources` lists the recording's
