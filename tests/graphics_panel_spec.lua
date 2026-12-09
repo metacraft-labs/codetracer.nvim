@@ -61,7 +61,7 @@ t.case("all 4 built-in backends emit valid protocol sequences and extmarks", fun
 
   -- 1. Raw unwrapped Sixel (NO DCS tmux wrapper for tmux 3.8 native Sixel)
   local sixel = images.encode_sixel(grid)
-  t.check(sixel:sub(1, 3) == ESC .. "Pq", "sixel starts with raw DCS Pq")
+  t.check(sixel:sub(1, 6) == ESC .. "P9;0q", "sixel starts with raw square-pixel DCS P9;0q")
   t.check(sixel:sub(-2) == ESC .. "\\", "sixel ends with ST")
   t.check(sixel:find(ESC .. "Ptmux;", 1, true) == nil, "sixel has NO tmux passthrough wrapper")
   t.check(sixel:find('"1;1;24;18', 1, true) ~= nil, "sixel carries raster dimensions")
@@ -217,7 +217,7 @@ t.case(":CodeTracerGraphics panel opens, scrolls, cycles backends/themes/views, 
   t.eq(st.backend, "sixel", "initial backend is sixel")
   t.eq(st.theme, "dark", "initial theme is dark")
   t.eq(st.view, "tall", "initial view is tall")
-  t.check(table.concat(emitted):find(ESC .. "Pq", 1, true) ~= nil, "panel emitted raw sixel")
+  t.check(table.concat(emitted):find(ESC .. "P9;0q", 1, true) ~= nil, "panel emitted raw sixel")
   t.check(table.concat(emitted):find(ESC .. "Ptmux;", 1, true) == nil, "panel sixel is unwrapped for tmux 3.8")
   t.check(vim.wo[st.win].winbar:find("0%%", 1, true) ~= nil, "winbar shows initial 0% scroll indicator")
 

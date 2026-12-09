@@ -294,7 +294,7 @@ function M.encode_sixel(grid)
     indexed[i + 1] = cid
   end
 
-  local out = { ESC, 'Pq"1;1;', tostring(w), ";", tostring(h), table.concat(palette_defs) }
+  local out = { ESC, 'P9;0q"1;1;', tostring(w), ";", tostring(h), table.concat(palette_defs) }
 
   for band_y = 0, h - 1, 6 do
     local band_colors = {}
