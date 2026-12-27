@@ -13,7 +13,6 @@ local M = {}
 
 M.VIEWS = { "tall", "visualizer", "eventlog" }
 M.BACKENDS = { "sixel", "kitty", "iterm2", "octant" }
-M.DEFAULT_DEMO = "/tmp/ct-demos/tall-graphical-demo.html"
 M.RESIZE_DEBOUNCE_MS = 60
 
 M._ns = vim.api.nvim_create_namespace("codetracer.graphics_panel")
@@ -79,9 +78,6 @@ local function build_source(panel)
       return { png_path = panel.file_path }
     end
     return { file = panel.file_path }
-  end
-  if panel.view == "tall" and panel.use_renderer ~= false and vim.fn.filereadable(M.DEFAULT_DEMO) == 1 then
-    return { file = M.DEFAULT_DEMO, view = "tall" }
   end
   return { view = panel.view }
 end

@@ -516,4 +516,47 @@ for line in sys.stdin:
   images.set_writer(nil)
 end)
 
+t.case("the renderer comes from the configuration, the environment or PATH only", function()
+  local executable = vim.fn.executable
+  local saved_opts, saved_env = state.opts, vim.env.CODETRACER_GRAPHICS_RENDERER
+  local asked = {}
+  state.opts = {}
+  vim.env.CODETRACER_GRAPHICS_RENDERER = nil
+  vim.fn.executable = function(name)
+    asked[#asked + 1] = name
+    return name:sub(1, 1) == "/" and 1 or 0
+  end
+  local ok, found = pcall(images.find_renderer)
+  vim.fn.executable = executable
+  state.opts, vim.env.CODETRACER_GRAPHICS_RENDERER = saved_opts, saved_env
+  t.eq(ok, true, "find_renderer returned")
+  t.eq(found, nil, "no built-in absolute path is accepted")
+  t.eq(table.concat(asked, " "), "ct-md-tui ct-rich-render", "only names looked up on PATH")
+end)
+
+t.case("the tall view asks the renderer for its own demo page", function()
+  local filereadable, system, saved_opts = vim.fn.filereadable, vim.fn.system, state.opts
+  local ran = {}
+  state.opts = { graphics_renderer = vim.v.progpath }
+  -- Every file "exists", so a page found at a fixed path would be used.
+  vim.fn.filereadable = function()
+    return 1
+  end
+  vim.fn.system = function(cmd)
+    ran[#ran + 1] = cmd
+    return ""
+  end
+  local ok, err = pcall(function()
+    images.render_source({ view = "tall" }, { theme = "dark", px_width = 401 })
+    panel.open("tall", { backend = "sixel", width = 50 })
+  end)
+  pcall(panel.close)
+  vim.fn.filereadable, vim.fn.system, state.opts = filereadable, system, saved_opts
+  t.check(ok, "rendered: " .. tostring(err))
+  t.check(#ran >= 2, "the renderer ran for the source and for the panel")
+  for _, cmd in ipairs(ran) do
+    t.eq(cmd[2], "--html-demo", "page argument")
+  end
+end)
+
 t.run()

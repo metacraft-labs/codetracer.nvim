@@ -956,7 +956,8 @@ end
 -- Shared renderer bridge (`ct-md-tui` / `ct-rich-render` + stdlib Python PNG crop)
 -- ---------------------------------------------------------------------------
 
---- Locate CodeTracer's shared Rich HTML renderer (`ct-md-tui` / `ct-rich-render`).
+--- Locate CodeTracer's shared Rich HTML renderer (`ct-md-tui` / `ct-rich-render`):
+--- the configured one, `CODETRACER_GRAPHICS_RENDERER`, or one on PATH.
 function M.find_renderer()
   local configured = state.opts and state.opts.graphics_renderer
   if type(configured) == "string" and configured ~= "" and vim.fn.executable(configured) == 1 then
@@ -967,8 +968,6 @@ function M.find_renderer()
     return env_cmd
   end
   local candidates = {
-    "/tmp/ct-md-tui-iterm",
-    "/tmp/ct-md-tui",
     "ct-md-tui",
     "ct-rich-render",
   }
@@ -1237,12 +1236,8 @@ function M.render_source(source, opts)
         hf:close()
       end
       cmd[#cmd + 1] = temp_html
-    elseif source.view == "visualizer" then
-      cmd[#cmd + 1] = "--html-demo"
     elseif source.view == "eventlog" then
       cmd[#cmd + 1] = "--event-log-demo"
-    elseif vim.fn.filereadable("/tmp/ct-demos/tall-graphical-demo.html") == 1 then
-      cmd[#cmd + 1] = "/tmp/ct-demos/tall-graphical-demo.html"
     else
       cmd[#cmd + 1] = "--html-demo"
     end
