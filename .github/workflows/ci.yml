@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, stable]
+  pull_request:
+    # Named bases: an unfiltered trigger also runs on pull requests into `agents`,
+    # which runs no CI (branching policy, "`agents` Has No CI").
+    branches: [dev, stable]
+
+# The jobs run `just` recipes inside the flake's dev shell, so a run is
+# reproduced locally with `nix develop --command just <recipe>`.
+#
+# `just test-integration` is not run here: it drives a real CodeTracer pane
+# server (`codetracer-tui`, built from the CodeTracer repository) over a real
+# recording, neither of which this repository builds. It is the gate run
+# locally before a change lands (see the Justfile for its variables).
+
+jobs:
+  # macOS arm64: temporary exception, runs on GitHub's hosted runner.
+  # Owner: promotions. Follow-up: the leg returns to our own runners when
+  # their capacity is back.
+  choose-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: macos-26
+      fallback: '["self-hosted","macos","arm64"]'
+
+  # Linux arm64 jobs run on GitHub's own ARM runners. The called workflow
+  # makes the choice, with a self-hosted runner as the fallback.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
+  lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [choose-linux-arm64, choose-macos]
+    permissions:
+      contents: read
+    name: Lint (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - linux-arm64
+          - [self-hosted, macos, arm64]
+    # `linux-arm64` stands for the runner choose-linux-arm64 names.
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: metacraft-labs/metacraft-github-actions/assert-workflow-triggers@dev
+        with:
+          mainline: dev
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run linters
+        run: nix develop --profile "$RUNNER_TEMP/codetracer-nvim-dev-shell" --command just lint
+
+  test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [choose-linux-arm64, choose-macos]
+    permissions:
+      contents: read
+    name: Test (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - linux-arm64
+          - [self-hosted, macos, arm64]
+    # `linux-arm64` stands for the runner choose-linux-arm64 names.
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Unit tests
+        run: nix develop --profile "$RUNNER_TEMP/codetracer-nvim-dev-shell" --command just test-unit
+
+  build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [choose-linux-arm64, choose-macos]
+    permissions:
+      contents: read
+    name: Build (${{ join(matrix.runner, '-') }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - [self-hosted, linux, x64]
+          - linux-arm64
+          - [self-hosted, macos, arm64]
+    # `linux-arm64` stands for the runner choose-linux-arm64 names.
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Modules load
+        run: nix develop --profile "$RUNNER_TEMP/codetracer-nvim-dev-shell" --command just build
+      - name: Nix package
+        run: nix build --print-build-logs .#default
