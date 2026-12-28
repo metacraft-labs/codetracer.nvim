@@ -63,6 +63,7 @@ function M.start(opts, on_ready)
   }, function(err, result)
     if err then
       on_ready(nil, "initialize failed: " .. (err.message or vim.inspect(err)))
+      M.abandon(conn)
       return
     end
     if not M.SUPPORTED_PROTOCOLS[result.protocolVersion] then
@@ -73,7 +74,7 @@ function M.start(opts, on_ready)
           table.concat(vim.tbl_keys(M.SUPPORTED_PROTOCOLS), ", ")
         )
       )
-      M.stop(conn)
+      M.abandon(conn)
       return
     end
     conn.info = result
@@ -119,6 +120,34 @@ function M.stop(conn, on_done)
       on_done()
     end
   end)
+end
+
+--- How long a refused or unanswered server is given to leave after `shutdown`
+--- before the plugin ends its own child through the client handle.
+M.STOP_GRACE_MS = 500
+
+--- Ask the server to leave, then end this connection's child if it is still
+--- running. Used when start fails or a probe is abandoned: `M.stop` alone
+--- waits for a `shutdown` answer that may never come. `:CodeTracer stop`
+--- still uses `M.stop` and waits.
+function M.abandon(conn)
+  if conn == nil or conn.closed or conn.client == nil then
+    return
+  end
+  M.stop(conn)
+  vim.defer_fn(function()
+    if conn.closed or conn.client == nil then
+      return
+    end
+    local closing = false
+    if conn.client.is_closing then
+      local ok, value = pcall(conn.client.is_closing)
+      closing = ok and value
+    end
+    if not closing then
+      pcall(conn.client.terminate)
+    end
+  end, M.STOP_GRACE_MS)
 end
 
 return M
