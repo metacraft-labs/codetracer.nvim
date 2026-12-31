@@ -201,4 +201,367 @@ t.case("ceding the file tree role leaves CodeTracer's file pane out", function()
   state.conn = nil
 end)
 
+-- A pane-server stand-in (tests/standin_pane_server.lua): speaks the same
+-- JSON-RPC framing, needs no CodeTracer build. Each case gets its own
+-- process and a pid file from `tempname()`, so the cases hold on Windows
+-- and macOS, as a user or as root, without a shared fixed name.
+local standin_script = vim.fn.getcwd() .. "/tests/standin_pane_server.lua"
+
+local function standin_cmd(mode, pidfile, delay_ms)
+  local cmd = { vim.v.progpath, "--clean", "-u", "NONE", "-l", standin_script, mode, pidfile }
+  if delay_ms then
+    cmd[#cmd + 1] = tostring(delay_ms)
+  end
+  return cmd
+end
+
+local function read_pid(pidfile)
+  local f = io.open(pidfile, "r")
+  if not f then
+    return nil
+  end
+  local text = f:read("*a") or ""
+  f:close()
+  return tonumber(text)
+end
+
+local function pid_alive(pid)
+  if not pid then
+    return false
+  end
+  return vim.uv.kill(pid, 0) == 0
+end
+
+local function wait_pid(pidfile)
+  local pid
+  t.wait_for(function()
+    pid = read_pid(pidfile)
+    return pid ~= nil
+  end, 5000, "the stand-in to write its pid")
+  return pid
+end
+
+local function wait_gone(pid, timeout, what)
+  return t.wait_for(function()
+    return not pid_alive(pid)
+  end, timeout or 5000, what or "the stand-in process to end")
+end
+
+local function start_opts(cmd)
+  return {
+    cmd = cmd,
+    capabilities = { media = { "text" }, tabs = true, mouseResize = true },
+    on_notification = function() end,
+  }
+end
+
+local function cleanup_pid(pid, pidfile)
+  if pid and pid_alive(pid) then
+    pcall(vim.uv.kill, pid, 15)
+    t.wait_for(function()
+      return not pid_alive(pid)
+    end, 2000)
+    if pid_alive(pid) then
+      pcall(vim.uv.kill, pid, 9)
+    end
+  end
+  os.remove(pidfile)
+end
+
+t.case("initialize refused: on_ready once, then the child is ended", function()
+  local rpc = require("codetracer.rpc")
+  local pidfile = vim.fn.tempname()
+  local ready_calls, ready_conn, ready_err = 0, "unset", nil
+  local conn = rpc.start(start_opts(standin_cmd("error", pidfile)), function(c, err)
+    ready_calls = ready_calls + 1
+    ready_conn = c
+    ready_err = err
+  end)
+  t.check(conn ~= nil and conn.client ~= nil, "start returns the connection")
+  local pid = wait_pid(pidfile)
+  t.check(pid_alive(pid), "the stand-in is running after initialize was refused")
+  t.wait_for(function()
+    return ready_calls > 0
+  end, 5000, "on_ready after the initialize error")
+  t.eq(ready_calls, 1, "on_ready is called exactly once")
+  t.eq(ready_conn, nil, "on_ready gets no connection")
+  t.check(
+    type(ready_err) == "string" and ready_err:find("initialize failed:", 1, true) ~= nil,
+    "the initialize error is reported: " .. tostring(ready_err)
+  )
+  wait_gone(pid, 5000, "the refused server's process to end")
+  t.eq(ready_calls, 1, "on_ready is still called exactly once after the child ends")
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("checkhealth: a server that never answers is ended after the wait", function()
+  local health = require("codetracer.health")
+  local ct = require("codetracer")
+  local state = require("codetracer.state")
+  local pidfile = vim.fn.tempname()
+  ct.setup({ cmd = standin_cmd("silent", pidfile) })
+  state.conn = nil
+  -- The user's wait stays 10 s; the test shortens it when the check allows.
+  health.INIT_WAIT_MS = 400
+  local reports = {}
+  local orig = {
+    start = vim.health.start,
+    ok = vim.health.ok,
+    warn = vim.health.warn,
+    error = vim.health.error,
+    info = vim.health.info,
+  }
+  vim.health.start = function() end
+  vim.health.ok = function(msg)
+    reports[#reports + 1] = { kind = "ok", msg = msg }
+  end
+  vim.health.warn = function(msg)
+    reports[#reports + 1] = { kind = "warn", msg = msg }
+  end
+  vim.health.error = function(msg)
+    reports[#reports + 1] = { kind = "error", msg = msg }
+  end
+  vim.health.info = function(msg)
+    reports[#reports + 1] = { kind = "info", msg = msg }
+  end
+  health.check()
+  vim.health.start = orig.start
+  vim.health.ok = orig.ok
+  vim.health.warn = orig.warn
+  vim.health.error = orig.error
+  vim.health.info = orig.info
+  health.INIT_WAIT_MS = 10000
+  local pid = wait_pid(pidfile)
+  local warned = false
+  for _, r in ipairs(reports) do
+    if r.kind == "warn" and r.msg == "the pane server did not answer within 10 s" then
+      warned = true
+    end
+  end
+  t.check(warned, "the unanswered wait still warns in the same words: " .. vim.inspect(reports))
+  wait_gone(pid, 5000, "the unanswered health-check server to end")
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("a successful start still hands back a live connection", function()
+  local rpc = require("codetracer.rpc")
+  local pidfile = vim.fn.tempname()
+  local ready_calls, ready_conn, ready_err = 0, nil, "unset"
+  local conn = rpc.start(start_opts(standin_cmd("ok", pidfile)), function(c, err)
+    ready_calls = ready_calls + 1
+    ready_conn = c
+    ready_err = err
+  end)
+  local pid = wait_pid(pidfile)
+  t.wait_for(function()
+    return ready_calls > 0
+  end, 5000, "on_ready after a successful initialize")
+  t.eq(ready_calls, 1, "on_ready once")
+  t.eq(ready_err, nil, "no error")
+  t.check(ready_conn == conn, "the same connection")
+  t.eq(conn.info.protocolVersion, 1, "protocol 1")
+  t.check(pid_alive(pid), "the server stays up after a successful start")
+  local stopped = false
+  rpc.stop(conn, function()
+    stopped = true
+  end)
+  t.wait_for(function()
+    return stopped
+  end, 5000, "shutdown")
+  wait_gone(pid, 5000, "the server to exit after shutdown")
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("stop waits for a slow shutdown answer", function()
+  local rpc = require("codetracer.rpc")
+  local pidfile = vim.fn.tempname()
+  local ready = false
+  local conn = rpc.start(start_opts(standin_cmd("slow_shutdown", pidfile, 800)), function(c)
+    ready = c ~= nil
+  end)
+  local pid = wait_pid(pidfile)
+  t.wait_for(function()
+    return ready
+  end, 5000, "initialize")
+  local stopped = false
+  local t0 = vim.uv.now()
+  rpc.stop(conn, function()
+    stopped = true
+  end)
+  t.wait_for(function()
+    return stopped
+  end, 5000, "slow shutdown")
+  t.check(vim.uv.now() - t0 >= 700, "stop waited for the slow shutdown answer")
+  wait_gone(pid, 5000, "the server to exit after the slow shutdown")
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("an unknown protocol still stops the server", function()
+  local rpc = require("codetracer.rpc")
+  local pidfile = vim.fn.tempname()
+  local ready_calls, ready_err = 0, nil
+  rpc.start(start_opts(standin_cmd("unknown", pidfile)), function(_, err)
+    ready_calls = ready_calls + 1
+    ready_err = err
+  end)
+  local pid = wait_pid(pidfile)
+  t.wait_for(function()
+    return ready_calls > 0
+  end, 5000, "on_ready for an unknown protocol")
+  t.eq(ready_calls, 1, "on_ready once")
+  t.check(
+    type(ready_err) == "string" and ready_err:find("protocol 99", 1, true) ~= nil,
+    "the protocol error: " .. tostring(ready_err)
+  )
+  wait_gone(pid, 5000, "the unknown-protocol server to end")
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("checkhealth reports a stand-in that initializes", function()
+  local health = require("codetracer.health")
+  local ct = require("codetracer")
+  local state = require("codetracer.state")
+  local pidfile = vim.fn.tempname()
+  ct.setup({ cmd = standin_cmd("ok", pidfile) })
+  state.conn = nil
+  local reports = {}
+  local orig_ok, orig_warn, orig_error, orig_start, orig_info =
+    vim.health.ok, vim.health.warn, vim.health.error, vim.health.start, vim.health.info
+  vim.health.start = function() end
+  vim.health.ok = function(msg)
+    reports[#reports + 1] = msg
+  end
+  vim.health.warn = function() end
+  vim.health.error = function(msg)
+    reports[#reports + 1] = "ERROR " .. msg
+  end
+  vim.health.info = function() end
+  health.check()
+  vim.health.ok, vim.health.warn, vim.health.error, vim.health.start, vim.health.info =
+    orig_ok, orig_warn, orig_error, orig_start, orig_info
+  local pid = read_pid(pidfile)
+  local text = table.concat(reports, "\n")
+  t.check(text:find("protocol 1", 1, true) ~= nil, "protocol reported: " .. text)
+  t.check(text:find("ERROR", 1, true) == nil, "no error: " .. text)
+  if pid then
+    wait_gone(pid, 5000, "the health-check server to end after a successful probe")
+  else
+    t.check(false, "the stand-in wrote its pid")
+  end
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("checkhealth: initialize refused ends the probe server", function()
+  local health = require("codetracer.health")
+  local ct = require("codetracer")
+  local state = require("codetracer.state")
+  local pidfile = vim.fn.tempname()
+  ct.setup({ cmd = standin_cmd("error", pidfile) })
+  state.conn = nil
+  local reports = {}
+  local orig_error, orig_start, orig_ok, orig_warn, orig_info =
+    vim.health.error, vim.health.start, vim.health.ok, vim.health.warn, vim.health.info
+  vim.health.start = function() end
+  vim.health.ok = function() end
+  vim.health.warn = function() end
+  vim.health.info = function() end
+  vim.health.error = function(msg)
+    reports[#reports + 1] = msg
+  end
+  health.check()
+  vim.health.error, vim.health.start, vim.health.ok, vim.health.warn, vim.health.info =
+    orig_error, orig_start, orig_ok, orig_warn, orig_info
+  local pid = wait_pid(pidfile)
+  local text = table.concat(reports, "\n")
+  t.check(
+    text:find("the pane server did not initialize:", 1, true) ~= nil,
+    "the initialize failure is reported: " .. text
+  )
+  wait_gone(pid, 5000, "the health-check server that refused initialize to end")
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("an unknown protocol that ignores shutdown still ends", function()
+  local rpc = require("codetracer.rpc")
+  local pidfile = vim.fn.tempname()
+  local ready_calls, ready_err = 0, nil
+  rpc.start(start_opts(standin_cmd("unknown_ignore", pidfile)), function(_, err)
+    ready_calls = ready_calls + 1
+    ready_err = err
+  end)
+  local pid = wait_pid(pidfile)
+  t.wait_for(function()
+    return ready_calls > 0
+  end, 5000, "on_ready for an unknown protocol")
+  t.eq(ready_calls, 1, "on_ready once")
+  t.check(
+    type(ready_err) == "string" and ready_err:find("protocol 99", 1, true) ~= nil,
+    "the protocol error: " .. tostring(ready_err)
+  )
+  wait_gone(pid, 5000, "the unknown-protocol server that ignored shutdown to end")
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("checkhealth leaves a running session's server alone", function()
+  local health = require("codetracer.health")
+  local ct = require("codetracer")
+  local state = require("codetracer.state")
+  local rpc = require("codetracer.rpc")
+  local pidfile = vim.fn.tempname()
+  local ready = false
+  local conn = rpc.start(start_opts(standin_cmd("ok", pidfile)), function(c)
+    ready = c ~= nil
+  end)
+  local pid = wait_pid(pidfile)
+  t.wait_for(function()
+    return ready
+  end, 5000, "initialize")
+  ct.setup({ cmd = standin_cmd("silent", vim.fn.tempname()) })
+  state.conn = conn
+  local reports = {}
+  local orig_ok, orig_start, orig_error, orig_warn, orig_info =
+    vim.health.ok, vim.health.start, vim.health.error, vim.health.warn, vim.health.info
+  vim.health.start = function() end
+  vim.health.ok = function(msg)
+    reports[#reports + 1] = msg
+  end
+  vim.health.error = function() end
+  vim.health.warn = function() end
+  vim.health.info = function() end
+  health.check()
+  vim.health.ok, vim.health.start, vim.health.error, vim.health.warn, vim.health.info =
+    orig_ok, orig_start, orig_error, orig_warn, orig_info
+  t.check(pid_alive(pid), "the running session server is not stopped by checkhealth")
+  t.check(table.concat(reports, "\n"):find("running:", 1, true) ~= nil, vim.inspect(reports))
+  rpc.stop(conn)
+  wait_gone(pid, 5000, "the session server to stop after the case")
+  state.conn = nil
+  cleanup_pid(pid, pidfile)
+end)
+
+t.case("stop and abandon of a missing connection are no-ops", function()
+  local rpc = require("codetracer.rpc")
+  local stopped = false
+  rpc.stop(nil, function()
+    stopped = true
+  end)
+  t.check(stopped, "stop(nil) still calls on_done")
+  rpc.abandon(nil)
+  rpc.abandon({ closed = true })
+end)
+
+t.case("a missing server binary still fails start without a child", function()
+  local rpc = require("codetracer.rpc")
+  local ready_calls, ready_conn, ready_err = 0, "unset", nil
+  local conn = rpc.start(start_opts({ vim.fn.tempname() .. "-no-such-codetracer-tui" }), function(c, err)
+    ready_calls = ready_calls + 1
+    ready_conn = c
+    ready_err = err
+  end)
+  t.eq(conn, nil, "no connection")
+  t.eq(ready_calls, 1, "on_ready once")
+  t.eq(ready_conn, nil, "no conn")
+  t.check(type(ready_err) == "string" and ready_err:find("could not start", 1, true) ~= nil, tostring(ready_err))
+end)
+
 t.run()

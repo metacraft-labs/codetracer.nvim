@@ -2,6 +2,9 @@
 --- whether it speaks a protocol this plugin understands.
 local M = {}
 
+--- How long `:checkhealth` waits for a fresh server to answer `initialize`.
+M.INIT_WAIT_MS = 10000
+
 function M.check()
   local health = vim.health
   health.start("codetracer.nvim")
@@ -36,7 +39,7 @@ function M.check()
   -- Ask a fresh server for its protocol version, then stop it.
   local rpc = require("codetracer.rpc")
   local done, result, failure = false, nil, nil
-  rpc.start({
+  local started = rpc.start({
     cmd = cmd,
     env = state.opts.env,
     capabilities = { media = { "text" }, tabs = true, mouseResize = true },
@@ -52,7 +55,7 @@ function M.check()
       done = true
     end)
   end)
-  vim.wait(10000, function()
+  vim.wait(M.INIT_WAIT_MS, function()
     return done
   end, 20)
   if failure then
@@ -69,6 +72,9 @@ function M.check()
     end
   else
     health.warn("the pane server did not answer within 10 s")
+    -- The wait ended with no answer: the child is still running, and
+    -- `on_ready` was never called, so nothing else will stop it.
+    rpc.abandon(started)
   end
 end
 
